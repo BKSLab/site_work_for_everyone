@@ -60,3 +60,10 @@ class FeedbackSchema(BaseModel):
     message: str = Field(..., min_length=10, max_length=2000)
     reply_email: EmailStr | None = None
     page: str | None = Field(None, max_length=500)
+    form_token: str = Field(..., min_length=43, max_length=43)
+    company_website: str = Field(default="", max_length=2048)
+
+
+class FeedbackTokenSchema(BaseModel):
+    token: str
+    expires_in: int

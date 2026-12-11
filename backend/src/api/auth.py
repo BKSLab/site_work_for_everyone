@@ -1,6 +1,8 @@
 import logging
+from ipaddress import ip_address
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Request, Response, status
+from slowapi.util import get_remote_address
 
 from src.core.limiter import limiter
 from src.dependencies.jwt import (
@@ -27,6 +29,7 @@ from src.schemas.users import (
     EmailOnlySchema,
     EmailVerifySchema,
     FeedbackSchema,
+    FeedbackTokenSchema,
     ForgotPasswordRequestSchema,
     MsgSchema,
     RefreshTokenRequestSchema,
@@ -35,12 +38,25 @@ from src.schemas.users import (
     UserLoginSchema,
     UserRegisterSchema,
 )
+from src.services.feedback_guard import TOKEN_TTL, FeedbackGuard
 from src.utils.create_token import create_token_pair
 from src.utils.send_feedback_email import send_feedback_email
 
 
 router = APIRouter(prefix='/auth', tags=['Auth'],)
 logger = logging.getLogger(__name__)
+feedback_guard = FeedbackGuard()
+
+
+def feedback_client_ip(request: Request) -> str:
+    # Next.js и публичный backend Nginx задают этот заголовок сами.
+    address = request.headers.get("x-feedback-client-ip")
+    if address:
+        try:
+            return str(ip_address(address))
+        except ValueError:
+            pass
+    return get_remote_address(request)
 
 
 @router.post(
@@ -613,6 +629,16 @@ async def user_logout(
         raise HTTPException(status_code=error.status_code, detail=error.detail)
 
 
+@router.get("/feedback/token", response_model=FeedbackTokenSchema)
+@limiter.limit("30/hour", key_func=feedback_client_ip)
+async def issue_feedback_token(request: Request, response: Response):
+    token = feedback_guard.issue_token()
+    if token is None:
+        raise HTTPException(status_code=503, detail="Форма временно недоступна. Попробуйте позже.")
+    response.headers["Cache-Control"] = "no-store"
+    return FeedbackTokenSchema(token=token, expires_in=TOKEN_TTL)
+
+
 @router.post(
     path="/feedback",
     status_code=status.HTTP_200_OK,
@@ -627,6 +653,7 @@ async def user_logout(
                 "application/json": {"example": {"detail": "Too Many Requests"}}
             },
         },
+        409: {"description": "Срок действия формы истёк или токен уже использован."},
         500: {
             "description": "Не удалось отправить сообщение.",
             "content": {
@@ -637,7 +664,7 @@ async def user_logout(
         },
     },
 )
-@limiter.limit("5/hour")
+@limiter.limit("5/hour", key_func=feedback_client_ip)
 async def send_feedback(request: Request, data: FeedbackSchema):
     """Принимает сообщение обратной связи и отправляет его администратору.
 
@@ -645,7 +672,17 @@ async def send_feedback(request: Request, data: FeedbackSchema):
         request: Объект запроса FastAPI.
         data: Текст сообщения, опциональный email для ответа и страница.
     """
-    logger.info("📧 /feedback — получено сообщение со страницы: %s.", data.page)
+    if not feedback_guard.consume_token(data.form_token):
+        raise HTTPException(
+            status_code=409,
+            detail="Форма устарела. Нажмите «Отправить сообщение» ещё раз.",
+        )
+    fingerprint = feedback_guard.reserve_message(data.message, data.form_token, data.company_website)
+    if fingerprint is None:
+        raise HTTPException(
+            status_code=429,
+            detail="Такое сообщение уже отправлялось недавно. Попробуйте позже.",
+        )
     try:
         await send_feedback_email(
             message=data.message,
@@ -654,6 +691,7 @@ async def send_feedback(request: Request, data: FeedbackSchema):
         )
         return MsgSchema(msg="Сообщение отправлено. Спасибо за обратную связь!")
     except Exception:
+        feedback_guard.release_message(fingerprint, data.form_token)
         logger.exception("Ошибка при отправке обратной связи.")
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

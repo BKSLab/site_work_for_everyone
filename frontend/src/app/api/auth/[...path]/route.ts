@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import type { ZodSchema } from "zod";
@@ -19,7 +20,7 @@ import {
     forgotPasswordSchema,
     resetPasswordSchema,
     resendCodeSchema,
-    feedbackSchema,
+    feedbackSubmissionSchema,
 } from "@/lib/schemas/auth";
 
 const AUTH_API_URL = process.env.AUTH_API_URL;
@@ -57,8 +58,14 @@ const PATH_SCHEMAS: Record<string, ZodSchema> = {
     "forgot-password": forgotPasswordSchema,
     "reset-password": resetPasswordSchema,
     "resend-verification-code": resendCodeSchema,
-    feedback: feedbackSchema,
+    feedback: feedbackSubmissionSchema,
 };
+
+function getFeedbackClientIp(request: NextRequest): string | undefined {
+    // Публичный Nginx перезаписывает X-Real-IP адресом соединения.
+    const address = request.headers.get("x-real-ip");
+    return address && isIP(address) ? address : undefined;
+}
 
 function getClientIp(request: NextRequest): string {
     return (
@@ -78,6 +85,11 @@ async function proxyAuthRequest(request: NextRequest, path: string) {
         "Content-Type": "application/json",
         "X-Request-ID": requestId,
     };
+    const isFeedback = path === "feedback" || path === "feedback/token";
+    if (isFeedback) {
+        const address = getFeedbackClientIp(request);
+        if (address) headers["X-Feedback-Client-IP"] = address;
+    }
 
     let body: string | undefined;
 
@@ -113,9 +125,9 @@ async function proxyAuthRequest(request: NextRequest, path: string) {
 
     // === Серверная валидация тела запроса (Zod) ===
     // Второй рубеж: работает даже если клиентская валидация обойдена
-    if (body && PATH_SCHEMAS[path]) {
+    if ((body || (path === "feedback" && request.method === "POST")) && PATH_SCHEMAS[path]) {
         try {
-            const parsed = JSON.parse(body);
+            const parsed = JSON.parse(body || "{}");
             const result = PATH_SCHEMAS[path].safeParse(parsed);
             if (!result.success) {
                 return NextResponse.json(
@@ -135,6 +147,7 @@ async function proxyAuthRequest(request: NextRequest, path: string) {
         method: request.method,
         headers,
     };
+    if (isFeedback) fetchOptions.cache = "no-store";
     if (body) {
         fetchOptions.body = body;
     }
@@ -239,6 +252,9 @@ async function proxyAuthRequest(request: NextRequest, path: string) {
     // === Все остальные случаи: проброс ответа as-is ===
     const res = NextResponse.json(data, { status: response.status });
     res.headers.set("X-Request-ID", requestId);
+    if (isFeedback) {
+        res.headers.set("Cache-Control", "no-store");
+    }
     return res;
 }
 
@@ -293,7 +309,9 @@ export async function POST(
     // 2. Rate limiting
     const limiter = PATH_LIMITERS[joinedPath];
     if (limiter) {
-        const ip = getClientIp(request);
+        const ip = joinedPath === "feedback"
+            ? getFeedbackClientIp(request) ?? "unknown"
+            : getClientIp(request);
         const result = limiter.check(ip);
         if (!result.allowed) {
             return NextResponse.json(

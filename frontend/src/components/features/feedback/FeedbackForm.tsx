@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { authApi } from "@/lib/api/auth";
 import { feedbackSchema } from "@/lib/schemas/auth";
 import { ApiRequestError } from "@/lib/api/client";
@@ -9,6 +9,14 @@ import { SectionHeading } from "@/components/ui/SectionHeading";
 import { useFormErrorFocus } from "@/components/features/auth/useFormErrorFocus";
 import { zodFieldErrors } from "@/lib/utils/validation";
 import styles from "./FeedbackForm.module.css";
+
+type PreparedToken = { token: string; expiresAt: number };
+
+async function loadFeedbackToken(): Promise<PreparedToken> {
+    const requestedAt = Date.now();
+    const { token, expires_in } = await authApi.getFeedbackToken();
+    return { token, expiresAt: requestedAt + expires_in * 1000 };
+}
 
 export function FeedbackForm() {
     const [message, setMessage] = useState("");
@@ -20,7 +28,13 @@ export function FeedbackForm() {
     const [isPending, setIsPending] = useState(false);
     const submittingRef = useRef(false);
     const draftRevisionRef = useRef(0);
+    const trapRef = useRef<HTMLInputElement>(null);
+    const tokenRef = useRef<Promise<PreparedToken | undefined> | null>(null);
     const focusInvalid = useFormErrorFocus();
+
+    useEffect(() => {
+        tokenRef.current ??= loadFeedbackToken().catch(() => undefined);
+    }, []);
 
     function validate(): boolean {
         setMessageError("");
@@ -53,11 +67,22 @@ export function FeedbackForm() {
         submittingRef.current = true;
         setIsPending(true);
         const submittedRevision = draftRevisionRef.current;
+        const trap = trapRef.current;
+        const companyWebsite = trap?.value ?? "";
+        if (trap) trap.value = "";
+        const pendingToken = tokenRef.current;
+        tokenRef.current = null;
         try {
+            const prepared = await pendingToken;
+            const { token } = prepared && prepared.expiresAt > Date.now()
+                ? prepared
+                : await loadFeedbackToken();
             const result = await authApi.sendFeedback({
                 message,
                 reply_email: replyEmail || undefined,
                 page: window.location.pathname,
+                form_token: token,
+                company_website: companyWebsite,
             });
             const draftUnchanged = draftRevisionRef.current === submittedRevision;
             setSuccessMsg(`${result.msg || "Сообщение отправлено."}${draftUnchanged ? "" : " Новая редакция сохранена."}`);
@@ -101,6 +126,9 @@ export function FeedbackForm() {
                 {isPending ? "Отправляем сообщение…" : successMsg}
             </p>
             <form onSubmit={handleSubmit} className={styles.form} noValidate>
+                <div hidden>
+                    <input type="text" name="company_website" ref={trapRef} autoComplete="off" tabIndex={-1} />
+                </div>
                 {serverError && (
                     <p role="alert" className={styles.error}>
                         {serverError}
@@ -177,9 +205,9 @@ export function FeedbackForm() {
                 <Button
                     type="submit"
                     variant="primary"
-                    disabled={isPending}
+                    aria-disabled={isPending || undefined}
                     aria-busy={isPending || undefined}
-                    className={styles.submit}
+                    className={`${styles.submit} aria-disabled:cursor-not-allowed aria-disabled:opacity-60`}
                 >
                     Отправить сообщение
                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

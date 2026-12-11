@@ -9,7 +9,7 @@ import type {
     AuthSuccessResponse,
     AuthUser,
 } from "@/types/auth";
-import type { FeedbackFormData } from "@/lib/schemas/auth";
+import type { FeedbackSubmission } from "@/lib/schemas/auth";
 import { ApiRequestError } from "./client";
 
 const AUTH_BASE = "/api/auth";
@@ -72,6 +72,17 @@ export const authApi = {
 
     me: () => authGet<{ user: AuthUser }>("/me"),
 
-    sendFeedback: (data: FeedbackFormData) =>
+    async getFeedbackToken(): Promise<{ token: string; expires_in: number }> {
+        const response = await fetch(`${AUTH_BASE}/feedback/token`, { cache: "no-store" });
+        const data = await response.json();
+        if (!response.ok) {
+            const detail = response.status === 429
+                ? "Слишком много запросов. Подождите и попробуйте снова."
+                : "Не удалось подготовить форму. Попробуйте позже.";
+            throw new ApiRequestError(response.status, detail);
+        }
+        return data;
+    },
+    sendFeedback: (data: FeedbackSubmission) =>
         authPost<AuthMsgResponse>("/feedback", data),
 };

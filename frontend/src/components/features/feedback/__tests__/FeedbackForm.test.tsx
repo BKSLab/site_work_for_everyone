@@ -2,8 +2,11 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiRequestError } from "@/lib/api/client";
 
-const { sendFeedback } = vi.hoisted(() => ({ sendFeedback: vi.fn() }));
-vi.mock("@/lib/api/auth", () => ({ authApi: { sendFeedback } }));
+const { getFeedbackToken, sendFeedback } = vi.hoisted(() => ({
+    getFeedbackToken: vi.fn(),
+    sendFeedback: vi.fn(),
+}));
+vi.mock("@/lib/api/auth", () => ({ authApi: { getFeedbackToken, sendFeedback } }));
 
 import { FeedbackForm } from "../FeedbackForm";
 
@@ -23,7 +26,10 @@ function submit() {
     fireEvent.submit(document.querySelector("form")!);
 }
 
-beforeEach(() => sendFeedback.mockReset().mockResolvedValue({ msg: "Сообщение отправлено." }));
+beforeEach(() => {
+    getFeedbackToken.mockReset().mockResolvedValue({ token: "a".repeat(43), expires_in: 1800 });
+    sendFeedback.mockReset().mockResolvedValue({ msg: "Сообщение отправлено." });
+});
 afterEach(cleanup);
 
 describe("feedback result and draft preservation", () => {
@@ -60,12 +66,15 @@ describe("feedback result and draft preservation", () => {
         render(<FeedbackForm />);
         const status = screen.getByRole("status");
         const message = screen.getByLabelText(/^Сообщение/);
+        const button = screen.getByRole("button", { name: "Отправить сообщение" });
         fill("A valid message", "person@example.com");
+        button.focus();
         act(() => { submit(); submit(); });
-        expect(sendFeedback).toHaveBeenCalledOnce();
-        expect(screen.getByRole("button", { name: "Отправить сообщение" })).toBeDisabled();
+        expect(button).toHaveAttribute("aria-disabled", "true");
+        expect(button).toHaveFocus();
         expect(status).toHaveTextContent("Отправляем сообщение…");
         expect(status.closest('[aria-busy="true"]')).toBeNull();
+        await waitFor(() => expect(sendFeedback).toHaveBeenCalledOnce());
         message.focus();
         await act(async () => request.resolve({ msg: "Сообщение отправлено." }));
         expect(screen.getByRole("status")).toBe(status);
@@ -73,10 +82,26 @@ describe("feedback result and draft preservation", () => {
         expect(message).toHaveFocus();
         expect(message).toHaveValue("");
         expect(screen.getByLabelText(/^Email/)).toHaveValue("");
-        expect(screen.getByRole("button", { name: "Отправить сообщение" })).toBeEnabled();
+        expect(button).not.toHaveAttribute("aria-disabled");
         fill("The next message");
         submit();
         await waitFor(() => expect(sendFeedback).toHaveBeenCalledTimes(2));
+    });
+
+    it("refreshes an expired token without adding an accessible input", async () => {
+        getFeedbackToken.mockResolvedValueOnce({ token: "a".repeat(43), expires_in: 0 });
+        getFeedbackToken.mockResolvedValueOnce({ token: "b".repeat(43), expires_in: 1800 });
+        render(<FeedbackForm />);
+        expect(screen.getAllByRole("textbox")).toHaveLength(2);
+        const trap = document.querySelector<HTMLInputElement>("[name=company_website]")!;
+        expect(trap).not.toBeVisible();
+        expect(trap.tabIndex).toBe(-1);
+        fill("Сообщение с номером телефона");
+        submit();
+        await waitFor(() => expect(sendFeedback).toHaveBeenCalledWith(expect.objectContaining({
+            form_token: "b".repeat(43),
+            company_website: "",
+        })));
     });
 
     it.each(["message", "email"])("preserves the entire new revision and current focus after a delayed success following a changed %s", async (field) => {

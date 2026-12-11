@@ -88,10 +88,15 @@ export const feedbackSchema = z.object({
         .max(255, "Email слишком длинный.")
         .or(z.literal(""))
         .optional(),
-    page: z.string().optional(),
+    page: z.string().max(500).optional(),
 });
 
-export type FeedbackFormData = z.infer<typeof feedbackSchema>;
+export const feedbackSubmissionSchema = feedbackSchema.extend({
+    form_token: z.string().length(43),
+    company_website: z.string().max(2048).optional(),
+});
+
+export type FeedbackSubmission = z.infer<typeof feedbackSubmissionSchema>;
 
 // Типы, выведенные из схем (могут заменить ручные типы в types/auth.ts)
 export type LoginFormData = z.infer<typeof loginSchema>;

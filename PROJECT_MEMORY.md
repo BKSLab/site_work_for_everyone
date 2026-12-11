@@ -42,6 +42,12 @@
 
 Админка `/admin` собирается в [backend/src/admin/__init__.py](backend/src/admin/__init__.py); вход использует `ADMIN_LOGIN`, `ADMIN_PASSWORD` и серверную сессию. `/admin/stats` — `StatsView` в [views.py](backend/src/admin/views.py): engine назначается до регистрации view, запросы выполняются последовательно в собственной короткой `AsyncSession`. Дневные и недельные границы считаются в UTC. Шаблон — [stats.html](backend/templates/sqladmin/stats.html), тема — [admin-theme.css](backend/static/admin-theme.css), оболочка — [base.html](backend/templates/sqladmin/base.html).
 
+## Обратная связь сайта
+
+Форма `/contact` получает одноразовый токен на 30 минут. Next.js проксирует форму в [FastAPI](backend/src/api/auth.py), который проверяет токен и повторы до SMTP. [FeedbackGuard](backend/src/services/feedback_guard.py) допускает до двух отправок одинакового нормализованного текста за час. Заполненное скрытое поле ограничивает повтор, но первое сообщение проходит. Email для ответа необязателен.
+
+Лимиты FastAPI на IP составляют 30 токенов и 5 попыток отправки в час. Next.js берёт IP формы из `X-Real-IP`, который выставляет публичный Nginx, и передаёт его в backend через `X-Feedback-Client-IP`. Nginx на отдельном порту backend перезаписывает этот заголовок адресом соединения. Токены и отпечатки повторов хранятся в памяти одного backend-воркера и сбрасываются при его перезапуске.
+
 ## Вера: доставка и восстановление
 
 Схемы: [backend/src/schemas/vera.py](backend/src/schemas/vera.py) и [frontend/src/lib/schemas/vera.ts](frontend/src/lib/schemas/vera.ts). Основная клиентская логика: [useVeraChat.ts](frontend/src/hooks/useVeraChat.ts). Backend-маршруты: [backend/src/api/vera.py](backend/src/api/vera.py).
