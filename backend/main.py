@@ -7,11 +7,11 @@ from fastapi.concurrency import asynccontextmanager
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.admin import create_admin
+from src.api.auth import feedback_request_id, log_feedback_event, rate_limit_exceeded_handler
 from src.api.auth import router as auth_router
 from src.api.vera import router as vera_router
 from src.core.config_logger import logger
@@ -102,12 +102,18 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     стандартный ответ 422.
     """
     error_details = exc.errors()
-    logger.warning(
-        "Ошибка валидации для запроса: %s %s. Детали: %s",
-        request.method,
-        request.url.path,
-        pformat(error_details),
-    )
+    if request.url.path == "/api/auth/feedback":
+        log_feedback_event(
+            "submission_rejected", feedback_request_id(request), level=logging.WARNING,
+            layer="backend", reason="validation", status=422,
+        )
+    else:
+        logger.warning(
+            "Ошибка валидации для запроса: %s %s. Детали: %s",
+            request.method,
+            request.url.path,
+            pformat(error_details),
+        )
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={"detail": error_details},
@@ -115,7 +121,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 
 app.include_router(auth_router, prefix='/api')
 app.include_router(vera_router, prefix='/api')

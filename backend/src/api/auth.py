@@ -1,7 +1,12 @@
+import json
 import logging
 from ipaddress import ip_address
+from time import monotonic
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 from src.core.limiter import limiter
@@ -57,6 +62,33 @@ def feedback_client_ip(request: Request) -> str:
         except ValueError:
             pass
     return get_remote_address(request)
+
+
+def feedback_request_id(request: Request) -> str:
+    try:
+        return str(UUID(request.headers.get("x-request-id", "")))
+    except ValueError:
+        return str(uuid4())
+
+
+def log_feedback_event(
+    event: str, request_id: str, *, level: int = logging.INFO, **fields: str | int | bool,
+) -> None:
+    logger.log(level, "feedback.%s %s", event, json.dumps({"request_id": request_id, **fields}))
+
+
+def rate_limit_exceeded_handler(request: Request, exc: RateLimitExceeded) -> Response:
+    route_name = getattr(request.scope.get("route"), "name", None)
+    if route_name in {"issue_feedback_token", "send_feedback"}:
+        log_feedback_event(
+            "rate_limited",
+            feedback_request_id(request),
+            level=logging.WARNING,
+            layer="backend",
+            stage="token" if route_name == "issue_feedback_token" else "submission",
+            status=429,
+        )
+    return _rate_limit_exceeded_handler(request, exc)
 
 
 @router.post(
@@ -632,9 +664,13 @@ async def user_logout(
 @router.get("/feedback/token", response_model=FeedbackTokenSchema)
 @limiter.limit("30/hour", key_func=feedback_client_ip)
 async def issue_feedback_token(request: Request, response: Response):
-    token = feedback_guard.issue_token()
-    if token is None:
+    request_id = feedback_request_id(request)
+    issued = feedback_guard.issue_token()
+    if issued is None:
+        log_feedback_event("token_unavailable", request_id, level=logging.WARNING, reason="capacity")
         raise HTTPException(status_code=503, detail="Форма временно недоступна. Попробуйте позже.")
+    token, form_id = issued
+    log_feedback_event("token_issued", request_id, form_id=form_id, ttl_seconds=TOKEN_TTL)
     response.headers["Cache-Control"] = "no-store"
     return FeedbackTokenSchema(token=token, expires_in=TOKEN_TTL)
 
@@ -672,31 +708,55 @@ async def send_feedback(request: Request, data: FeedbackSchema):
         request: Объект запроса FastAPI.
         data: Текст сообщения, опциональный email для ответа и страница.
     """
-    if not feedback_guard.consume_token(data.form_token):
+    request_id = feedback_request_id(request)
+    honeypot_filled = bool(data.company_website.strip())
+    consumed = feedback_guard.consume_token(data.form_token)
+    if consumed is None:
+        log_feedback_event(
+            "submission_checked", request_id, decision="reject",
+            reason="invalid_or_expired_token", honeypot_filled=honeypot_filled, status=409,
+        )
         raise HTTPException(
             status_code=409,
             detail="Форма устарела. Нажмите «Отправить сообщение» ещё раз.",
         )
-    fingerprint = feedback_guard.reserve_message(data.message, data.form_token, data.company_website)
+    form_id, token_age_ms = consumed
+    fingerprint, recent_matches = feedback_guard.reserve_message(data.message, data.form_token, honeypot_filled)
+    accepted = fingerprint is not None
+    log_feedback_event(
+        "submission_checked", request_id, form_id=form_id, token_age_ms=token_age_ms,
+        honeypot_filled=honeypot_filled, recent_matches=recent_matches,
+        decision="allow" if accepted else "reject",
+        reason="accepted" if accepted else "duplicate",
+    )
     if fingerprint is None:
         raise HTTPException(
             status_code=429,
             detail="Такое сообщение уже отправлялось недавно. Попробуйте позже.",
         )
+    started_at = monotonic()
     try:
         await send_feedback_email(
             message=data.message,
             reply_email=str(data.reply_email) if data.reply_email else None,
             page=data.page,
         )
-        return MsgSchema(msg="Сообщение отправлено. Спасибо за обратную связь!")
-    except Exception:
+    except Exception as error:
         feedback_guard.release_message(fingerprint, data.form_token)
-        logger.exception("Ошибка при отправке обратной связи.")
+        log_feedback_event(
+            "delivery_result", request_id, level=logging.ERROR, form_id=form_id,
+            outcome="failed", duration_ms=round((monotonic() - started_at) * 1000),
+            error_type=type(error).__name__,
+        )
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Не удалось отправить сообщение. Попробуйте позже.",
         )
+    log_feedback_event(
+        "delivery_result", request_id, form_id=form_id, outcome="sent",
+        duration_ms=round((monotonic() - started_at) * 1000),
+    )
+    return MsgSchema(msg="Сообщение отправлено. Спасибо за обратную связь!")
 
 
 @router.post(

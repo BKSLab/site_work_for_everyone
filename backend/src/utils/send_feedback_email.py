@@ -41,13 +41,13 @@ async def _send_feedback_message(
                 return
         except ConnectionRefusedError as error:
             last_error = error
-            logger.exception("❌ Попытка %s — не удалось подключиться к SMTP.", attempt)
+            logger.warning("❌ Попытка %s — не удалось подключиться к SMTP.", attempt)
         except aiosmtplib.SMTPException as error:
             last_error = error
-            logger.exception("❌ SMTP ошибка на попытке %s.", attempt)
+            logger.warning("❌ SMTP ошибка на попытке %s (%s).", attempt, type(error).__name__)
         except Exception as error:
             last_error = error
-            logger.exception("❌ Непредвиденная ошибка на попытке %s.", attempt)
+            logger.warning("❌ Непредвиденная ошибка на попытке %s (%s).", attempt, type(error).__name__)
 
         if attempt < retries:
             await asyncio.sleep(delay)
@@ -65,7 +65,6 @@ async def send_feedback_email(
 ) -> None:
     """Отправляет письмо с обратной связью администратору."""
     to_email = settings.email.feedback_email.get_secret_value()
-    logger.info("📧 Отправка обратной связи на %s.", to_email)
 
     msg = MIMEMultipart()
     msg["From"] = settings.email.from_email.get_secret_value()

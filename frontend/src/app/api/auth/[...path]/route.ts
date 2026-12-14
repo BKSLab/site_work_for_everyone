@@ -76,7 +76,8 @@ function getClientIp(request: NextRequest): string {
 }
 
 async function proxyAuthRequest(request: NextRequest, path: string) {
-    const requestId = getRequestId(request);
+    const isFeedback = path === "feedback" || path === "feedback/token";
+    const requestId = isFeedback ? crypto.randomUUID() : getRequestId(request);
     const startTime = Date.now();
 
     const url = new URL(`/api/auth/${path}`, AUTH_API_URL);
@@ -85,7 +86,6 @@ async function proxyAuthRequest(request: NextRequest, path: string) {
         "Content-Type": "application/json",
         "X-Request-ID": requestId,
     };
-    const isFeedback = path === "feedback" || path === "feedback/token";
     if (isFeedback) {
         const address = getFeedbackClientIp(request);
         if (address) headers["X-Feedback-Client-IP"] = address;
@@ -130,12 +130,22 @@ async function proxyAuthRequest(request: NextRequest, path: string) {
             const parsed = JSON.parse(body || "{}");
             const result = PATH_SCHEMAS[path].safeParse(parsed);
             if (!result.success) {
+                if (isFeedback) {
+                    logger.warn("feedback.submission_rejected", {
+                        requestId, layer: "frontend", reason: "validation", status: 422,
+                    });
+                }
                 return NextResponse.json(
                     { detail: result.error.issues[0]?.message ?? "Validation error" },
                     { status: 422 }
                 );
             }
         } catch {
+            if (isFeedback) {
+                logger.warn("feedback.submission_rejected", {
+                    requestId, layer: "frontend", reason: "invalid_json", status: 400,
+                });
+            }
             return NextResponse.json(
                 { detail: "Invalid request body" },
                 { status: 400 }
@@ -218,7 +228,7 @@ async function proxyAuthRequest(request: NextRequest, path: string) {
             path: `/api/auth/${path}`,
             method: request.method,
             status: response.status,
-            detail: data.detail,
+            ...(isFeedback ? {} : { detail: data.detail }),
         });
     }
 
@@ -314,6 +324,11 @@ export async function POST(
             : getClientIp(request);
         const result = limiter.check(ip);
         if (!result.allowed) {
+            if (joinedPath === "feedback") {
+                logger.warn("feedback.rate_limited", {
+                    requestId: crypto.randomUUID(), layer: "frontend", stage: "submission", status: 429,
+                });
+            }
             return NextResponse.json(
                 { detail: "Слишком много запросов. Подождите и попробуйте снова." },
                 {
